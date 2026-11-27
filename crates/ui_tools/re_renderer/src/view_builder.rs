@@ -25,6 +25,9 @@ pub enum ViewBuilderError {
 
     #[error(transparent)]
     Renderer(#[from] crate::RendererRegistrationError),
+
+    #[error("Invalid external depth attachment: {0}")]
+    InvalidExternalDepth(String),
 }
 
 /// The highest level rendering block in `re_renderer`.
@@ -65,9 +68,56 @@ struct ViewTargetSetup {
     /// The main target with MSAA resolved.
     /// If MSAA is disabled, this is the same as `main_target_msaa`.
     main_target_resolved: GpuTexture,
-    depth_buffer: GpuTexture,
+    depth_buffer: DepthBuffer,
 
     resolution_in_pixel: [u32; 2],
+}
+
+/// Depth buffer of a view, either allocated by the [`ViewBuilder`] or supplied by the caller.
+enum DepthBuffer {
+    Owned(GpuTexture),
+    External {
+        view: wgpu::TextureView,
+        load_op: wgpu::LoadOp<f32>,
+    },
+}
+
+impl DepthBuffer {
+    fn view(&self) -> &wgpu::TextureView {
+        match self {
+            Self::Owned(texture) => &texture.default_view,
+            Self::External { view, .. } => view,
+        }
+    }
+}
+
+/// A depth buffer that is owned by the caller rather than by the [`ViewBuilder`].
+///
+/// This allows `re_renderer` to share depth with another renderer it is embedded in (for
+/// example a game engine), so that `re_renderer` primitives and the host's geometry occlude
+/// each other correctly.
+/// See [`ViewBuilder::new_with_external_depth`].
+///
+/// The texture must:
+/// * have format [`ViewBuilder::MAIN_TARGET_DEPTH_FORMAT`]
+/// * be 2D with a size matching [`TargetConfiguration::resolution_in_pixel`]
+/// * have a sample count matching the [`RenderConfig::msaa_mode`] of the [`RenderContext`]
+/// * have [`wgpu::TextureUsages::RENDER_ATTACHMENT`] usage
+/// * use reverse-z, i.e. cleared to `0.0` (far) and tested with [`wgpu::CompareFunction::GreaterEqual`]
+///
+/// Optionally it should also have [`wgpu::TextureUsages::TEXTURE_BINDING`] usage, otherwise
+/// volume rendering can't read the depth and won't be occluded by it.
+///
+/// Depth written by `re_renderer` is always stored, so the host can keep using it afterwards.
+#[derive(Debug, Clone)]
+pub struct ExternalDepthAttachment {
+    pub texture: wgpu::Texture,
+
+    /// How to initialize the depth buffer at the start of the main pass.
+    ///
+    /// Use [`wgpu::LoadOp::Load`] to test against depth written by the host,
+    /// or [`ViewBuilder::DEFAULT_DEPTH_CLEAR`] to start from an empty depth buffer.
+    pub load_op: wgpu::LoadOp<f32>,
 }
 
 /// Configures the camera placement in the orthographic frustum,
@@ -447,6 +497,69 @@ impl ViewBuilder {
         config: TargetConfiguration,
         view_id: ViewBuilderId,
     ) -> Result<Self, ViewBuilderError> {
+        Self::new_impl(ctx, config, view_id, None)
+    }
+
+    /// Like [`Self::new`], but renders into a depth buffer supplied by the caller instead of
+    /// allocating one.
+    ///
+    /// This is useful when embedding `re_renderer` in another renderer: by passing the host's
+    /// depth buffer with [`wgpu::LoadOp::Load`], primitives drawn by `re_renderer` are correctly
+    /// occluded by (and occlude) the host's geometry.
+    ///
+    /// See [`ExternalDepthAttachment`] for the requirements on the depth texture.
+    pub fn new_with_external_depth(
+        ctx: &RenderContext,
+        config: TargetConfiguration,
+        view_id: ViewBuilderId,
+        external_depth: ExternalDepthAttachment,
+    ) -> Result<Self, ViewBuilderError> {
+        let texture = &external_depth.texture;
+        let expected_sample_count = ctx.render_config().msaa_mode.sample_count();
+        let [width, height] = config.resolution_in_pixel;
+        let error = if texture.format() != Self::MAIN_TARGET_DEPTH_FORMAT {
+            Some(format!(
+                "format is {:?}, expected {:?}",
+                texture.format(),
+                Self::MAIN_TARGET_DEPTH_FORMAT
+            ))
+        } else if texture.dimension() != wgpu::TextureDimension::D2 {
+            Some(format!(
+                "dimension is {:?}, expected D2",
+                texture.dimension()
+            ))
+        } else if texture.width() != width || texture.height() != height {
+            Some(format!(
+                "size is {}x{}, expected {width}x{height}",
+                texture.width(),
+                texture.height()
+            ))
+        } else if texture.sample_count() != expected_sample_count {
+            Some(format!(
+                "sample count is {}, expected {expected_sample_count}",
+                texture.sample_count()
+            ))
+        } else if !texture
+            .usage()
+            .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+        {
+            Some("texture lacks RENDER_ATTACHMENT usage".to_owned())
+        } else {
+            None
+        };
+        if let Some(error) = error {
+            return Err(ViewBuilderError::InvalidExternalDepth(error));
+        }
+
+        Self::new_impl(ctx, config, view_id, Some(external_depth))
+    }
+
+    fn new_impl(
+        ctx: &RenderContext,
+        config: TargetConfiguration,
+        view_id: ViewBuilderId,
+        external_depth: Option<ExternalDepthAttachment>,
+    ) -> Result<Self, ViewBuilderError> {
         re_tracing::profile_function!();
 
         // Can't handle 0 size resolution since this would imply creating zero sized textures.
@@ -500,25 +613,37 @@ impl ViewBuilder {
             main_target_msaa.clone()
         };
 
-        let can_sample_main_depth =
-            !msaa_enabled || ctx.device_caps().tier.support_sampling_msaa_texture();
-        let depth_buffer = ctx.gpu_resources.textures.alloc(
-            &ctx.device,
-            &TextureDesc {
-                label: format!("{:?} - depth buffer", config.name).into(),
-                size,
-                mip_level_count: 1,
-                sample_count: render_cfg.msaa_mode.sample_count(),
-                dimension: wgpu::TextureDimension::D2,
-                format: Self::MAIN_TARGET_DEPTH_FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | if can_sample_main_depth {
-                        wgpu::TextureUsages::TEXTURE_BINDING
-                    } else {
-                        wgpu::TextureUsages::empty()
-                    },
-            },
-        );
+        let (depth_buffer, depth_resolve_processor) = if let Some(external_depth) = external_depth {
+            let ExternalDepthAttachment { texture, load_op } = external_depth;
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let depth_resolve_processor = DepthResolveProcessor::new_external(ctx, &texture, &view);
+            (
+                DepthBuffer::External { view, load_op },
+                depth_resolve_processor,
+            )
+        } else {
+            let can_sample_main_depth =
+                !msaa_enabled || ctx.device_caps().tier.support_sampling_msaa_texture();
+            let depth_buffer = ctx.gpu_resources.textures.alloc(
+                &ctx.device,
+                &TextureDesc {
+                    label: format!("{:?} - depth buffer", config.name).into(),
+                    size,
+                    mip_level_count: 1,
+                    sample_count: render_cfg.msaa_mode.sample_count(),
+                    dimension: wgpu::TextureDimension::D2,
+                    format: Self::MAIN_TARGET_DEPTH_FORMAT,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | if can_sample_main_depth {
+                            wgpu::TextureUsages::TEXTURE_BINDING
+                        } else {
+                            wgpu::TextureUsages::empty()
+                        },
+                },
+            );
+            let depth_resolve_processor = DepthResolveProcessor::new(ctx, &depth_buffer);
+            (DepthBuffer::Owned(depth_buffer), depth_resolve_processor)
+        };
         let projection_from_view = config
             .projection_from_view
             .projection_from_view(config.resolution_in_pixel);
@@ -696,8 +821,6 @@ impl ViewBuilder {
             .num_view_builders_created
             .fetch_add(1, std::sync::atomic::Ordering::Release);
 
-        let depth_resolve_processor = DepthResolveProcessor::new(ctx, &setup.depth_buffer);
-
         let mut view_builder = Self {
             setup,
             draw_phase_manager,
@@ -804,13 +927,20 @@ impl ViewBuilder {
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &setup.depth_buffer.default_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: Self::DEFAULT_DEPTH_CLEAR,
-                        store: if reads_mainphase_depth_buffer {
-                            wgpu::StoreOp::Store
-                        } else {
-                            wgpu::StoreOp::Discard
+                    view: setup.depth_buffer.view(),
+                    depth_ops: Some(match &setup.depth_buffer {
+                        DepthBuffer::Owned(_) => wgpu::Operations {
+                            load: Self::DEFAULT_DEPTH_CLEAR,
+                            store: if reads_mainphase_depth_buffer {
+                                wgpu::StoreOp::Store
+                            } else {
+                                wgpu::StoreOp::Discard
+                            },
+                        },
+                        // The caller owns the depth buffer and may want to use it afterwards.
+                        DepthBuffer::External { load_op, .. } => wgpu::Operations {
+                            load: *load_op,
+                            store: wgpu::StoreOp::Store,
                         },
                     }),
                     stencil_ops: None,
