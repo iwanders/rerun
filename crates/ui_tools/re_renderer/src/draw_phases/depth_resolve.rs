@@ -21,8 +21,28 @@ pub struct DepthResolveProcessor {
 }
 
 struct DepthResolvePass {
-    source_bind_group: GpuBindGroup,
+    source_bind_group: SourceBindGroup,
     pipeline: GpuRenderPipelineHandle,
+}
+
+/// Bind group for the depth source.
+///
+/// Pooled for depth textures owned by `re_renderer`, raw for externally supplied ones
+/// (which aren't known to the resource pools).
+enum SourceBindGroup {
+    Pooled(GpuBindGroup),
+    External(wgpu::BindGroup),
+}
+
+impl std::ops::Deref for SourceBindGroup {
+    type Target = wgpu::BindGroup;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Pooled(bind_group) => bind_group,
+            Self::External(bind_group) => bind_group,
+        }
+    }
 }
 
 impl DepthResolveProcessor {
@@ -30,8 +50,75 @@ impl DepthResolveProcessor {
     /// Both single-sample and multisampled sources are converted, except on WebGL.
     pub fn new(ctx: &RenderContext, source: &GpuTexture) -> Self {
         let can_resolve = ctx.device_caps().tier.support_sampling_msaa_texture();
+        Self::new_impl(
+            ctx,
+            source.creation_desc.size,
+            source.creation_desc.sample_count,
+            can_resolve,
+            |layout| {
+                SourceBindGroup::Pooled(ctx.gpu_resources.bind_groups.alloc(
+                    &ctx.device,
+                    &ctx.gpu_resources,
+                    &BindGroupDesc {
+                        label: "depth resolve source".into(),
+                        entries: smallvec![BindGroupEntry::DefaultTextureView(source.handle)],
+                        layout,
+                    },
+                ))
+            },
+        )
+    }
+
+    /// Like [`Self::new`], but for a depth texture that is not owned by `re_renderer`.
+    ///
+    /// If the texture lacks [`wgpu::TextureUsages::TEXTURE_BINDING`] usage, it can't be read,
+    /// and a zero-depth placeholder is supplied instead (same as on WebGL).
+    pub fn new_external(
+        ctx: &RenderContext,
+        texture: &wgpu::Texture,
+        view: &wgpu::TextureView,
+    ) -> Self {
+        let can_bind = texture
+            .usage()
+            .contains(wgpu::TextureUsages::TEXTURE_BINDING);
+        if !can_bind {
+            re_log::warn_once!(
+                "External depth texture lacks TEXTURE_BINDING usage, volumes won't be occluded by it."
+            );
+        }
+        let can_resolve = can_bind && ctx.device_caps().tier.support_sampling_msaa_texture();
+        Self::new_impl(
+            ctx,
+            texture.size(),
+            texture.sample_count(),
+            can_resolve,
+            |layout| {
+                let layouts = ctx.gpu_resources.bind_group_layouts.resources();
+                #[expect(clippy::unwrap_used)] // Layout was just created.
+                let layout = layouts.get(layout).unwrap();
+                SourceBindGroup::External(ctx.device.create_bind_group(
+                    &wgpu::BindGroupDescriptor {
+                        label: Some("depth resolve source (external)"),
+                        layout,
+                        entries: &[wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(view),
+                        }],
+                    },
+                ))
+            },
+        )
+    }
+
+    fn new_impl(
+        ctx: &RenderContext,
+        source_size: wgpu::Extent3d,
+        source_sample_count: u32,
+        can_resolve: bool,
+        create_source_bind_group: impl FnOnce(GpuBindGroupLayoutHandle) -> SourceBindGroup,
+    ) -> Self {
         let size = if can_resolve {
-            source.creation_desc.size
+            source_size
         } else {
             // WebGL cannot resolve MSAA depth without redrawing the scene
             // Use a 1x1 texture as a placeholder for the resolved depth.
@@ -60,12 +147,18 @@ impl DepthResolveProcessor {
         );
         Self {
             resolved_depth,
-            resolve_pass: can_resolve.then(|| Self::create_resolve_pass(ctx, source)),
+            resolve_pass: can_resolve.then(|| {
+                Self::create_resolve_pass(ctx, source_sample_count, create_source_bind_group)
+            }),
         }
     }
 
-    fn create_resolve_pass(ctx: &RenderContext, source: &GpuTexture) -> DepthResolvePass {
-        let multisampled = source.creation_desc.sample_count > 1;
+    fn create_resolve_pass(
+        ctx: &RenderContext,
+        source_sample_count: u32,
+        create_source_bind_group: impl FnOnce(GpuBindGroupLayoutHandle) -> SourceBindGroup,
+    ) -> DepthResolvePass {
+        let multisampled = source_sample_count > 1;
         let layout = ctx.gpu_resources.bind_group_layouts.get_or_create(
             &ctx.device,
             &BindGroupLayoutDesc {
@@ -82,15 +175,7 @@ impl DepthResolveProcessor {
                 }],
             },
         );
-        let source_bind_group = ctx.gpu_resources.bind_groups.alloc(
-            &ctx.device,
-            &ctx.gpu_resources,
-            &BindGroupDesc {
-                label: "depth resolve source".into(),
-                entries: smallvec![BindGroupEntry::DefaultTextureView(source.handle)],
-                layout,
-            },
-        );
+        let source_bind_group = create_source_bind_group(layout);
         let pipeline = Self::create_pipeline(ctx, layout, multisampled);
         DepthResolvePass {
             source_bind_group,
@@ -163,7 +248,7 @@ impl DepthResolveProcessor {
             multiview_mask: None,
         });
         pass.set_pipeline(pipelines.get(resolve_pass.pipeline)?);
-        pass.set_bind_group(0, &resolve_pass.source_bind_group, &[]);
+        pass.set_bind_group(0, &*resolve_pass.source_bind_group, &[]);
         pass.draw(0..3, 0..1);
 
         Ok(self.resolved_depth.clone())
