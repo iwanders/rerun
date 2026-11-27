@@ -1168,3 +1168,129 @@ impl ViewBuilder {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Color32, PointCloudBuilder, Size};
+
+    const SIZE: u32 = 64;
+
+    /// Fills an external depth buffer with `initial_depth`, draws a point in the middle of the
+    /// view into it and returns the resulting depth in the middle.
+    fn depth_after_drawing_point(initial_depth: f32) -> f32 {
+        let mut ctx = RenderContext::new_test_with_msaa(MsaaMode::Off);
+        let depth_texture = ctx.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("external depth"),
+            size: wgpu::Extent3d {
+                width: SIZE,
+                height: SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: ViewBuilder::MAIN_TARGET_DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        // `SIZE * 4` bytes per row is a multiple of `COPY_BYTES_PER_ROW_ALIGNMENT`.
+        let readback_buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("depth readback"),
+            size: (SIZE * SIZE * 4) as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        ctx.execute_test_frame(|ctx| {
+            let mut encoder = ctx.device.create_command_encoder(&Default::default());
+            // Stand-in for the host renderer filling the depth buffer.
+            encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("host depth pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_texture.create_view(&Default::default()),
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(initial_depth),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+
+            let mut view_builder = ViewBuilder::new_with_external_depth(
+                ctx,
+                TargetConfiguration {
+                    resolution_in_pixel: [SIZE, SIZE],
+                    ..Default::default()
+                },
+                ViewBuilderId::new(0),
+                ExternalDepthAttachment {
+                    texture: depth_texture.clone(),
+                    load_op: wgpu::LoadOp::Load,
+                },
+            )
+            .expect("Failed to create view builder");
+            let mut points = PointCloudBuilder::new(ctx);
+            points.batch("point").add_points_slow(
+                &[glam::vec3(0.0, 0.0, -5.0)],
+                &[Size::new_scene_units(1.0)],
+                &[Color32::RED],
+                &[],
+            );
+            view_builder
+                .queue_draw(
+                    ctx,
+                    points.into_draw_data().expect("Failed to build points"),
+                )
+                .expect("Failed to queue points");
+            let draw_commands = view_builder.draw(ctx, Rgba::BLACK).expect("Failed to draw");
+
+            let mut readback_encoder = ctx.device.create_command_encoder(&Default::default());
+            readback_encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &depth_texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::DepthOnly,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback_buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(SIZE * 4),
+                        rows_per_image: None,
+                    },
+                },
+                depth_texture.size(),
+            );
+            [encoder.finish(), draw_commands, readback_encoder.finish()]
+        });
+
+        readback_buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, |_| {});
+        ctx.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("Failed to wait for readback");
+        let depth: Vec<f32> = bytemuck::pod_collect_to_vec(
+            &readback_buffer
+                .slice(..)
+                .get_mapped_range()
+                .expect("Failed to map readback buffer"),
+        );
+        depth[(SIZE / 2 * SIZE + SIZE / 2) as usize]
+    }
+
+    #[test]
+    fn external_depth_is_loaded_and_stored() {
+        // Reverse-z: 0.0 is infinitely far away, 1.0 is the near plane.
+        // Far: the point is drawn and its depth stored.
+        assert!(depth_after_drawing_point(0.0) > 0.0);
+        // Near: the point is occluded, the depth stays as it was.
+        assert_eq!(depth_after_drawing_point(1.0), 1.0);
+    }
+}
