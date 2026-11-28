@@ -20,7 +20,11 @@ members = [
   "tests/rust/re_integration_test",
   "tests/rust/test_*",
 ]
-exclude = ["examples/rust/revy", "examples/rust/chess_robby_fischer"]
+exclude = [
+  "examples/rust/revy",
+  "examples/rust/chess_robby_fischer",
+  "examples/rust/re_renderer_in_bevy", # Depends on Bevy, has its own workspace.
+]
 
 [workspace.package]
 authors = ["rerun.io <opensource@rerun.io>"]
